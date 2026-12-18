@@ -23,10 +23,13 @@ call of a jitted function.
 
 import dataclasses
 import functools
+import math
 
 import haiku as hk
 import jax
 import jax.numpy as jnp
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import triton as plgpu
 import numpy as np
 from scipy import sparse
 import xarray as xr
@@ -344,6 +347,47 @@ def _update_blocks_in_place(fn, blocks, xs=()):
   return out
 
 
+@functools.partial(jax.custom_vjp, nondiff_argnums=(2, 3))
+def sorted_segment_sum(data, segment_ids, num_segments, interpret=False):
+  shape = (num_segments, *data.shape[1:])
+  width = math.prod(data.shape[1:])
+  if not data.shape[0] or not num_segments or not width:
+    return jnp.zeros(shape, data.dtype)
+  starts = jnp.searchsorted(segment_ids, jnp.arange(num_segments), side="left")
+  ends = jnp.searchsorted(segment_ids, jnp.arange(num_segments), side="right")
+  tile = 128
+
+  def kernel(x, start, end, out):
+    node = pl.program_id(0)
+    cols = pl.program_id(1) * tile + jnp.arange(tile)
+
+    def add_edge(i, acc):
+      return acc + plgpu.load(x.at[i, cols], mask=cols < width, other=0)
+
+    total = jax.lax.fori_loop(start[node], end[node], add_edge, jnp.zeros(tile, data.dtype))
+    plgpu.store(out.at[node, cols], total, mask=cols < width)
+
+  return pl.pallas_call(
+      kernel, out_shape=jax.ShapeDtypeStruct((num_segments, width), data.dtype),
+      grid=(num_segments, -(-width // tile)), interpret=interpret,
+      compiler_params=plgpu.CompilerParams(num_warps=4), name="sorted_segment_sum"
+  )(data.reshape(data.shape[0], width), starts, ends).reshape(shape)
+
+
+def _sum_fwd(data, segment_ids, num_segments, interpret):
+  return sorted_segment_sum(data, segment_ids, num_segments, interpret), segment_ids
+
+
+def _sum_bwd(num_segments, interpret, segment_ids, cotangent):
+  if not num_segments:
+    return jnp.zeros((len(segment_ids), *cotangent.shape[1:]), cotangent.dtype), None
+  ids = jnp.where(segment_ids < 0, num_segments, segment_ids)
+  return jnp.take(cotangent, ids, axis=0, mode="fill", fill_value=0), None
+
+
+sorted_segment_sum.defvjp(_sum_fwd, _sum_bwd)
+
+
 class ChunkedDeepGNN(_ORIG["DeepGNN"]):
   """deep_gnn.DeepGNN with a blocked path for the one-step grid<->mesh GNNs.
 
@@ -472,6 +516,8 @@ class ChunkedDeepGNN(_ORIG["DeepGNN"]):
     gather_rcv = f["gather_nodes_for_edges_fn"].receivers is not None
     mesh_rcv_proj = f["pre_gather_receivers_for_edges_fn"][name](mesh) if gather_rcv else None
     acc_dtype = jnp.float32 if self._f32_aggregation else mesh.dtype
+    sum_edges = (sorted_segment_sum if attention_impl() == "pallas" else
+                 functools.partial(jax.ops.segment_sum, indices_are_sorted=True))
 
     def messages(e, s, r):
       # Row-wise matmul commutes with the gather; gathering first avoids a [points, F] buffer.
@@ -488,7 +534,7 @@ class ChunkedDeepGNN(_ORIG["DeepGNN"]):
     def one_block(acc, xs):
       e, s, r = xs
       msg = messages(e, s, r)
-      acc = acc + jax.ops.segment_sum(msg.astype(acc_dtype), r, num_mesh, indices_are_sorted=True)
+      acc = acc + sum_edges(msg.astype(acc_dtype), r, num_mesh)
       return acc, None
 
     acc, _ = hk.scan(one_block, jnp.zeros((num_mesh, batch, feat), acc_dtype), (
